@@ -1,13 +1,14 @@
-
-import html
-import re
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 import streamlit as st
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
+
+from engines import (
+    GloveSearchEngine,
+    IndoBERTSearchEngine,
+    load_and_prepare_dataset,
+)
+from engines.glove_engine import VECTOR_SIZE
 
 
 # ==================================================
@@ -17,243 +18,88 @@ from sklearn.metrics.pairwise import cosine_similarity
 BASE_DIR = Path(__file__).resolve().parent
 GLOVE_PATH = BASE_DIR / "datasets" / "glove_50dim_wiki.id.case.text.txt"
 CSV_PATH = BASE_DIR / "datasets" / "indonesian_news_clean.csv"
-VECTOR_SIZE = 50
+INDOBERT_CACHE_PATH = BASE_DIR / "datasets" / "indobert_doc_embeddings.npy"
+
+SAMPLE_QUERIES = [
+    "harga bahan pokok naik menjelang ramadan",
+    "kebijakan suku bunga bank indonesia dan inflasi",
+    "timnas indonesia lolos piala asia",
+    "kecerdasan buatan dan transformasi digital",
+    "bencana banjir di jakarta dan evakuasi warga",
+    "korupsi dana bansos dan penegakan hukum",
+]
 
 st.set_page_config(
-    page_title="Semantic News Search - Optimized",
+    page_title="Semantic News Search - GloVe vs IndoBERT",
     page_icon="📰",
     layout="wide",
 )
 
 st.title("📰 Semantic News Search Engine")
 st.caption(
-    "Versi eksperimen: GloVe 50d + TF-IDF + "
-    "Judul, Konten, dan Tag Berita"
+    "Perbandingan Static Embedding (GloVe 50d + TF-IDF) vs "
+    "Contextual Embedding (IndoBERT Base P1)"
 )
 
 
-# Stopword umum. Kata penting seperti "tidak", "tanpa",
-# "naik", dan "turun" sengaja tidak dihapus.
-STOPWORDS = {
-    "yang", "dan", "di", "ke", "dari", "ini", "itu",
-    "untuk", "pada", "dengan", "atau", "sebagai", "oleh",
-    "dalam", "adalah", "juga", "akan", "telah", "sudah",
-    "dapat", "bisa", "para", "agar", "karena", "bahwa",
-    "saat", "secara", "menjadi", "tersebut", "antara",
-    "hingga", "sehingga", "serta", "pun", "ia", "dia",
-}
-
-
-def clean_text(text):
-    """Normalisasi teks dasar tanpa mengubah makna kata."""
-    text = html.unescape(str(text))
-    text = re.sub(r"<[^>]*>", " ", text)
-    text = text.lower()
-    tokens = re.findall(r"[^\W_]+", text, flags=re.UNICODE)
-    return " ".join(tokens)
-
-
 # ==================================================
-# 2. MEMUAT MODEL DAN MEMBANGUN INDEKS
+# 2. MEMUAT DATASET & ENGINE PENCARIAN
 # ==================================================
 
-@st.cache_resource(show_spinner="Memuat model GloVe...")
-def load_glove_model():
-    if not GLOVE_PATH.exists():
-        raise FileNotFoundError(f"Model tidak ditemukan: {GLOVE_PATH}")
 
-    embeddings = {}
-
-    with open(GLOVE_PATH, "r", encoding="utf-8") as file:
-        for line in file:
-            values = line.rstrip().split()
-
-            if len(values) != VECTOR_SIZE + 1:
-                continue
-
-            word = values[0]
-
-            try:
-                vector = np.asarray(values[1:], dtype=np.float32)
-            except ValueError:
-                continue
-
-            embeddings[word] = vector
-
-    if not embeddings:
-        raise ValueError("Model GloVe kosong atau formatnya tidak valid.")
-
-    return embeddings
+@st.cache_resource(show_spinner="Memuat dan membersihkan dataset berita...")
+def get_dataset() -> pd.DataFrame:
+    return load_and_prepare_dataset(CSV_PATH)
 
 
-def average_vector(text, model, max_tokens=None):
-    """Rata-rata vektor kata yang tersedia dalam model."""
-    tokens = text.split()
-
-    if max_tokens is not None:
-        tokens = tokens[:max_tokens]
-
-    vectors = []
-
-    for word in tokens:
-        if word in STOPWORDS:
-            continue
-
-        vector = model.get(word)
-
-        # Coba variasi kapitalisasi jika bentuk kecil tidak tersedia.
-        if vector is None:
-            vector = model.get(word.capitalize())
-
-        if vector is not None:
-            vectors.append(vector)
-
-    if not vectors:
-        return np.zeros(VECTOR_SIZE, dtype=np.float32)
-
-    return np.mean(vectors, axis=0).astype(np.float32)
+@st.cache_resource(show_spinner="Membangun indeks pencarian GloVe + TF-IDF...")
+def get_glove_engine(_df: pd.DataFrame) -> GloveSearchEngine:
+    return GloveSearchEngine(_df, GLOVE_PATH, vector_size=VECTOR_SIZE)
 
 
-@st.cache_resource(show_spinner="Membangun indeks pencarian berita...")
-def build_search_index():
-    model = load_glove_model()
-
-    if not CSV_PATH.exists():
-        raise FileNotFoundError(f"Dataset tidak ditemukan: {CSV_PATH}")
-
-    df = pd.read_csv(CSV_PATH)
-
-    required_columns = ["Judul", "Content", "Link"]
-    missing = [col for col in required_columns if col not in df.columns]
-
-    if missing:
-        raise ValueError(f"Kolom dataset tidak ditemukan: {missing}")
-
-    # Tangani nilai kosong dan abaikan berita tanpa judul.
-    for col in df.columns:
-        df[col] = df[col].fillna("").astype(str).str.strip()
-
-    df = df[df["Judul"] != ""].copy()
-
-    # Pengaman: jangan tampilkan URL yang sama berulang kali.
-    df = df.drop_duplicates(subset=["Link"], keep="first")
-    df = df.reset_index(drop=True)
-
-    tag_columns = [
-        col for col in df.columns
-        if re.fullmatch(r"tag\d+", col, flags=re.IGNORECASE)
-    ]
-
-    df["_title_clean"] = df["Judul"].map(clean_text)
-    df["_content_clean"] = df["Content"].map(clean_text)
-
-    if tag_columns:
-        df["_tags_clean"] = (
-            df[tag_columns].agg(" ".join, axis=1).map(clean_text)
-        )
-    else:
-        df["_tags_clean"] = ""
-
-    # TF-IDF melihat seluruh informasi berita.
-    # Judul sengaja diulang agar istilah pada judul lebih menonjol.
-    df["_search_text"] = (
-        df["_title_clean"] + " "
-        + df["_title_clean"] + " "
-        + df["_tags_clean"] + " "
-        + df["_content_clean"]
-    ).str.strip()
-
-    tfidf = TfidfVectorizer(
-        lowercase=False,
-        ngram_range=(1, 2),
-        min_df=2,
-        max_df=0.98,
-        max_features=200_000,
-        sublinear_tf=True,
-        dtype=np.float32,
-        token_pattern=r"(?u)\b\w+\b",
+@st.cache_resource(show_spinner="Memuat model IndoBERT (indobenchmark/indobert-base-p1)...")
+def get_indobert_engine(_df: pd.DataFrame) -> IndoBERTSearchEngine:
+    return IndoBERTSearchEngine(
+        _df,
+        cache_path=INDOBERT_CACHE_PATH,
+        auto_build=False,
     )
 
-    tfidf_matrix = tfidf.fit_transform(df["_search_text"])
-
-    # Bangun vektor GloVe untuk setiap berita.
-    # Judul paling penting, lalu konten, lalu tag.
-    doc_vectors = np.zeros(
-        (len(df), VECTOR_SIZE),
-        dtype=np.float32,
-    )
-
-    for i, row in enumerate(
-        df[["_title_clean", "_content_clean", "_tags_clean"]]
-        .itertuples(index=False, name=None)
-    ):
-        title, content, tags = row
-
-        title_vec = average_vector(title, model)
-        content_vec = average_vector(content, model, max_tokens=250)
-        tags_vec = average_vector(tags, model, max_tokens=50)
-
-        parts = [
-            (title_vec, 0.65),
-            (content_vec, 0.25),
-            (tags_vec, 0.10),
-        ]
-
-        valid_parts = [
-            (vec, weight)
-            for vec, weight in parts
-            if np.linalg.norm(vec) > 0
-        ]
-
-        if valid_parts:
-            total_weight = sum(weight for _, weight in valid_parts)
-
-            combined = sum(
-                vec * weight for vec, weight in valid_parts
-            ) / total_weight
-
-            doc_vectors[i] = combined
-
-    return model, df, doc_vectors, tfidf, tfidf_matrix
-
-
-def minmax_normalize(scores):
-    """Normalisasi skor dalam satu kumpulan hasil query."""
-    scores = np.asarray(scores, dtype=np.float32)
-
-    low = float(scores.min())
-    high = float(scores.max())
-
-    if high - low < 1e-8:
-        return np.zeros_like(scores)
-
-    return (scores - low) / (high - low)
-
-
-# ==================================================
-# 3. MENYIAPKAN MODEL
-# ==================================================
 
 try:
-    (
-        glove_model,
-        df_news,
-        doc_vectors,
-        tfidf_vectorizer,
-        tfidf_matrix,
-    ) = build_search_index()
+    df_news = get_dataset()
+    glove_engine = get_glove_engine(df_news)
 except Exception as error:
-    st.error(f"Gagal mempersiapkan indeks: {error}")
+    st.error(f"Gagal mempersiapkan baseline GloVe + TF-IDF: {error}")
     st.stop()
 
+try:
+    indobert_engine = get_indobert_engine(df_news)
+    indobert_ready = indobert_engine.doc_embeddings is not None
+    indobert_error = None
+except Exception as error:
+    indobert_engine = None
+    indobert_ready = False
+    indobert_error = str(error)
 
-col1, col2, col3 = st.columns(3)
+
+# ==================================================
+# 3. METRIK RINGKAS & SIDEBAR
+# ==================================================
+
+col1, col2, col3, col4 = st.columns(4)
 col1.metric("Jumlah berita", f"{len(df_news):,}")
-col2.metric("Dimensi GloVe", VECTOR_SIZE)
-col3.metric("Metode pencarian", "Hybrid")
+col2.metric("Dimensi GloVe", f"{VECTOR_SIZE}d")
+col3.metric("Dimensi IndoBERT", "768d")
+if indobert_ready:
+    indexed_n = indobert_engine.doc_embeddings.shape[0]
+    cache_status = f"Siap ({indexed_n:,} dok)" if indexed_n < len(df_news) else "Siap (Full)"
+else:
+    cache_status = "Belum dibangun"
+col4.metric("Status Cache IndoBERT", cache_status)
 
 top_k = st.sidebar.slider(
-    "Jumlah hasil pencarian",
+    "Jumlah hasil pencarian (Top-K)",
     min_value=1,
     max_value=20,
     value=5,
@@ -261,167 +107,215 @@ top_k = st.sidebar.slider(
 
 st.sidebar.markdown("---")
 st.sidebar.info(
-    "Skor akhir menggabungkan GloVe dan TF-IDF. "
-    "Skor bukan probabilitas relevansi."
+    "**Baseline:** GloVe 50d (Judul 65%, Konten 25%, Tag 10%) + TF-IDF.\n\n"
+    "**IndoBERT:** `indobenchmark/indobert-base-p1` dengan Mean Pooling "
+    "pada *last hidden state* (768d)."
 )
 
 
+def render_news_card(
+    rank: int,
+    row: pd.Series,
+    metrics: list[tuple[str, str]],
+    overlap_note: str | None = None,
+) -> None:
+    """Tampilkan satu kartu hasil berita."""
+    title = row["Judul"]
+    link = row["Link"]
+
+    with st.container(border=True):
+        st.markdown(f"#### #{rank} — {title}")
+        if overlap_note:
+            st.caption(f"🔗 {overlap_note}")
+
+        cols = st.columns(len(metrics))
+        for col, (label, val) in zip(cols, metrics):
+            col.metric(label, val)
+
+        metadata = []
+        if row.get("Waktu", ""):
+            metadata.append(f"Tanggal: {row['Waktu']}")
+        if row.get("source", ""):
+            metadata.append(f"Sumber: {row['source']}")
+        if metadata:
+            st.caption(" | ".join(metadata))
+
+        if link.startswith(("http://", "https://")):
+            st.link_button("Buka berita asli", link)
+
+        content = row.get("Content", "")
+        if content:
+            with st.expander("Lihat cuplikan konten"):
+                st.write(content[:800] + ("..." if len(content) > 800 else ""))
+
+
 # ==================================================
-# 4. FORM PENCARIAN
+# 4. TABS ANTARMUKA
 # ==================================================
 
-with st.form("search_form"):
-    query = st.text_input(
-        "Masukkan kata kunci atau kalimat",
-        placeholder="Contoh: harga bahan pokok naik",
+tab_compare, tab_single = st.tabs([
+    "⚖️ Side-by-Side Comparison (GloVe vs IndoBERT)",
+    "🔍 Pencarian Tunggal (GloVe + TF-IDF)",
+])
+
+
+with tab_compare:
+    st.subheader("Komparasi Peringkat: Static vs Contextual Embedding")
+
+    if not indobert_ready:
+        if indobert_error:
+            st.error(f"Gagal memuat model IndoBERT: {indobert_error}")
+        else:
+            st.warning(
+                f"Cache vektor dokumen IndoBERT belum ditemukan di `{INDOBERT_CACHE_PATH.name}`. "
+                "Jalankan `python evaluate_benchmark.py` atau klik tombol di bawah untuk membangunnya."
+            )
+            if st.button("⚙️ Bangun Cache Embedding IndoBERT Sekarang"):
+                progress_bar = st.progress(0.0, text="Memulai encoding dokumen IndoBERT...")
+
+                def _update_progress(done: int, total: int) -> None:
+                    progress_bar.progress(done / max(total, 1), text=f"Encoding {done:,}/{total:,} dokumen...")
+
+                indobert_engine.build_and_save_embeddings(progress_callback=_update_progress)
+                st.success("Cache embedding IndoBERT selesai dibangun!")
+                st.rerun()
+
+    selected_sample = st.selectbox(
+        "Pilih contoh kueri uji (opsional):",
+        ["-- Ketik kueri sendiri --"] + SAMPLE_QUERIES,
     )
 
-    submitted = st.form_submit_button("🔍 Cari Berita")
-
-if submitted:
-    query_clean = clean_text(query)
-
-    if not query_clean:
-        st.warning("Masukkan kata kunci terlebih dahulu.")
-        st.stop()
-
-    tokens = [
-        word for word in query_clean.split()
-        if word not in STOPWORDS
-    ]
-
-    known_tokens = [
-        word for word in tokens
-        if word in glove_model or word.capitalize() in glove_model
-    ]
-
-    query_vector = average_vector(query_clean, glove_model)
-
-    # Skor semantik GloVe.
-    if np.linalg.norm(query_vector) > 0:
-        glove_scores = cosine_similarity(
-            query_vector.reshape(1, -1),
-            doc_vectors,
-        )[0]
-    else:
-        glove_scores = np.zeros(len(df_news), dtype=np.float32)
-
-    # Skor pencocokan kata/frasa menggunakan TF-IDF.
-    query_tfidf = tfidf_vectorizer.transform([query_clean])
-
-    if query_tfidf.nnz > 0:
-        tfidf_scores = cosine_similarity(
-            query_tfidf,
-            tfidf_matrix,
-        )[0]
-    else:
-        tfidf_scores = np.zeros(len(df_news), dtype=np.float32)
-
-    # Jika query tidak memiliki token GloVe, gunakan TF-IDF saja.
-    if not known_tokens and query_tfidf.nnz == 0:
-        st.warning(
-            "Tidak ada kata query yang cocok dengan kosakata model "
-            "atau indeks TF-IDF. Coba kata lain."
+    with st.form("compare_form"):
+        default_q = "" if selected_sample == "-- Ketik kueri sendiri --" else selected_sample
+        compare_query = st.text_input(
+            "Masukkan kueri untuk dibandingkan",
+            value=default_q,
+            placeholder="Contoh: kebijakan suku bunga bank indonesia dan inflasi",
         )
-        st.stop()
+        compare_submitted = st.form_submit_button("⚖️ Bandingkan Kedua Model")
 
-    glove_norm = minmax_normalize(glove_scores)
-    tfidf_norm = minmax_normalize(tfidf_scores)
+    if compare_submitted:
+        if not compare_query.strip():
+            st.warning("Masukkan kata kunci terlebih dahulu.")
+        elif not indobert_ready:
+            st.error("Cache IndoBERT belum siap. Bangun cache terlebih dahulu.")
+        else:
+            glove_res = glove_engine.search(compare_query, top_k=top_k)
+            indobert_res = indobert_engine.search(compare_query, top_k=top_k)
 
-    if not known_tokens:
-        combined_scores = tfidf_norm
-    elif query_tfidf.nnz == 0:
-        combined_scores = glove_norm
-    else:
-        combined_scores = (
-            0.65 * glove_norm
-            + 0.35 * tfidf_norm
+            glove_idx_list = glove_res["indices"].tolist()
+            indobert_idx_list = indobert_res["indices"].tolist()
+
+            overlap_set = set(glove_idx_list) & set(indobert_idx_list)
+            union_set = set(glove_idx_list) | set(indobert_idx_list)
+            jaccard = len(overlap_set) / len(union_set) if union_set else 0.0
+
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Latency GloVe + TF-IDF", f"{glove_res['latency_ms']:.1f} ms")
+            m2.metric("Latency IndoBERT", f"{indobert_res['latency_ms']:.1f} ms")
+            m3.metric(f"Overlap Top-{top_k}", f"{len(overlap_set)} / {top_k}")
+            m4.metric("Jaccard Similarity", f"{jaccard:.2f}")
+
+            glove_rank_map = {idx: r for r, idx in enumerate(glove_idx_list, start=1)}
+            indobert_rank_map = {idx: r for r, idx in enumerate(indobert_idx_list, start=1)}
+
+            col_left, col_right = st.columns(2)
+
+            with col_left:
+                st.markdown("### 📘 GloVe 50d + TF-IDF (Static)")
+                if not glove_res["has_matches"]:
+                    st.warning("Tidak ada kata kueri yang cocok dengan kosakata GloVe/TF-IDF.")
+                else:
+                    for rank, idx in enumerate(glove_idx_list, start=1):
+                        row = df_news.iloc[idx]
+                        note = (
+                            f"Juga muncul di IndoBERT (#{indobert_rank_map[idx]})"
+                            if idx in indobert_rank_map
+                            else None
+                        )
+                        render_news_card(
+                            rank=rank,
+                            row=row,
+                            metrics=[
+                                ("Skor Gabungan", f"{glove_res['combined_scores'][idx]:.4f}"),
+                                ("Cosine GloVe", f"{glove_res['glove_scores'][idx]:.4f}"),
+                                ("Cosine TF-IDF", f"{glove_res['tfidf_scores'][idx]:.4f}"),
+                            ],
+                            overlap_note=note,
+                        )
+
+            with col_right:
+                st.markdown("### 🤖 IndoBERT Base P1 (Contextual)")
+                for rank, idx in enumerate(indobert_idx_list, start=1):
+                    row = df_news.iloc[idx]
+                    note = (
+                        f"Juga muncul di GloVe (#{glove_rank_map[idx]})"
+                        if idx in glove_rank_map
+                        else None
+                    )
+                    render_news_card(
+                        rank=rank,
+                        row=row,
+                        metrics=[
+                            ("Cosine IndoBERT", f"{indobert_res['scores'][idx]:.4f}"),
+                        ],
+                        overlap_note=note,
+                    )
+
+
+with tab_single:
+    with st.form("search_form"):
+        query = st.text_input(
+            "Masukkan kata kunci atau kalimat",
+            placeholder="Contoh: harga bahan pokok naik",
+        )
+        submitted = st.form_submit_button("🔍 Cari Berita")
+
+    if submitted:
+        res = glove_engine.search(query, top_k=top_k)
+
+        if not res["query_clean"]:
+            st.warning("Masukkan kata kunci terlebih dahulu.")
+            st.stop()
+
+        if not res["has_matches"]:
+            st.warning(
+                "Tidak ada kata query yang cocok dengan kosakata model "
+                "atau indeks TF-IDF. Coba kata lain."
+            )
+            st.stop()
+
+        st.subheader(f"Hasil pencarian: {query}")
+        st.caption(
+            f"Urutan menggunakan skor gabungan GloVe dan TF-IDF "
+            f"(Latency: {res['latency_ms']:.1f} ms)."
         )
 
-    top_indices = np.argsort(combined_scores)[::-1][:top_k]
-
-    st.subheader(f"Hasil pencarian: {query}")
-
-    st.caption(
-        "Urutan menggunakan skor gabungan GloVe dan TF-IDF. "
-        "Skor gabungan telah dinormalisasi untuk query ini."
-    )
-
-    for rank, idx in enumerate(top_indices, start=1):
-        row = df_news.iloc[idx]
-
-        title = row["Judul"]
-        link = row["Link"]
-
-        with st.container(border=True):
-            st.markdown(f"### #{rank} — {title}")
-
-            score_col1, score_col2, score_col3 = st.columns(3)
-            score_col1.metric(
-                "Skor gabungan",
-                f"{combined_scores[idx]:.4f}",
-            )
-            score_col2.metric(
-                "Cosine GloVe",
-                f"{glove_scores[idx]:.4f}",
-            )
-            score_col3.metric(
-                "Cosine TF-IDF",
-                f"{tfidf_scores[idx]:.4f}",
+        for rank, idx in enumerate(res["indices"], start=1):
+            row = df_news.iloc[idx]
+            render_news_card(
+                rank=rank,
+                row=row,
+                metrics=[
+                    ("Skor gabungan", f"{res['combined_scores'][idx]:.4f}"),
+                    ("Cosine GloVe", f"{res['glove_scores'][idx]:.4f}"),
+                    ("Cosine TF-IDF", f"{res['tfidf_scores'][idx]:.4f}"),
+                ],
             )
 
-            metadata = []
+        with st.expander("📊 Detail teknis GloVe dan TF-IDF"):
+            st.write("Kata query yang ditemukan dalam model GloVe:")
+            st.write(res["known_tokens"] or "Tidak ada")
 
-            if row.get("Waktu", ""):
-                metadata.append(f"Tanggal: {row['Waktu']}")
+            st.write("Kata yang tidak ditemukan dalam GloVe:")
+            st.write(res["missing_tokens"] or "Tidak ada")
 
-            if row.get("source", ""):
-                metadata.append(f"Sumber: {row['source']}")
-
-            if metadata:
-                st.caption(" | ".join(metadata))
-
-            if link.startswith(("http://", "https://")):
-                st.link_button("Buka berita asli", link)
-
-            content = row.get("Content", "")
-
-            if content:
-                with st.expander("Lihat cuplikan konten"):
-                    st.write(content[:800] + ("..." if len(content) > 800 else ""))
-
-    # ==================================================
-    # 5. DETAIL TEKNIS
-    # ==================================================
-
-    with st.expander("📊 Detail teknis GloVe dan TF-IDF"):
-        st.write("Kata query yang ditemukan dalam model GloVe:")
-        st.write(known_tokens or "Tidak ada")
-
-        missing = [
-            word for word in query_clean.split()
-            if word not in glove_model
-            and word.capitalize() not in glove_model
-        ]
-
-        st.write("Kata yang tidak ditemukan dalam GloVe:")
-        st.write(missing or "Tidak ada")
-
-        if known_tokens:
-            st.write("Vektor kata (50 dimensi):")
-
-            vectors = {
-                word: glove_model.get(word, glove_model.get(word.capitalize()))
-                for word in known_tokens
-            }
-
-            st.dataframe(
-                pd.DataFrame(vectors).T,
-                use_container_width=True,
-            )
-
-        st.write(
-            "GloVe mengukur kedekatan semantik berdasarkan vektor. "
-            "TF-IDF memberikan bobot pada kata dan frasa dalam dokumen. "
-            "Keduanya digabung untuk menyusun peringkat berita."
-        )
+            if res["known_tokens"]:
+                st.write("Vektor kata (50 dimensi):")
+                vectors = {
+                    word: glove_engine.glove_model.get(
+                        word, glove_engine.glove_model.get(word.capitalize())
+                    )
+                    for word in res["known_tokens"]
+                }
+                st.dataframe(pd.DataFrame(vectors).T, use_container_width=True)

@@ -17,7 +17,7 @@ Repositori ini adalah pengembangan lanjutan dari proyek *Semantic News Search En
 - **Static Embedding Baseline:** `datasets/glove_50dim_wiki.id.case.text.txt` (370.013 kata, 50 dimensi).
   - Pembobotan struktur berita: Judul (65%), Konten (25%), Tag (10%).
   - Skor Hybrid: $S_{hybrid} = 0.65 \cdot G' + 0.35 \cdot T'$ (Min-Max Normalized).
-- **UI Framework:** Streamlit (`app_optimized.py` atau `app.py`).
+- **UI Framework:** Streamlit (`app_optimized.py`).
 
 ---
 
